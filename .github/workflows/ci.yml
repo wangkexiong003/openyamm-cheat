@@ -1,0 +1,179 @@
+# Step 1 — meta: resolve the latest tag of the given repository.
+# Later jobs consume the output as: ${{ needs.meta.outputs.tag }}
+#
+# Triggers: a push (code change) or a manual/HTTP-triggered workflow run.
+
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REPO: pjasicek/openyamm
+
+jobs:
+  meta:
+    name: Resolve the latest tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve the latest tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$REPO"
+          # gh api /tags returns newest first; .[0] is the latest tag.
+          tag="$(gh api "repos/$repo/tags" --jq '.[0].name // empty')"
+          echo "Latest tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  # Step 2 — Windows x64, copied from the reference. The checkout paths and CMake flags
+  # still need to be adapted to this repository.
+  windows:
+    name: Windows x64
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          # Explicitly check out the input repo at the tag resolved by meta,
+          # instead of this workflow's own repository.
+          repository: ${{ env.REPO }}
+          ref: ${{ needs.meta.outputs.tag }}
+          path: openyamm
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CMakeLists.txt
+            /LICENSE
+            /COPYRIGHT
+            /cmake/
+            /core/
+            /engine/
+            /game/
+            /third_party/cgltf/
+            /packaging/
+            /tools/openyamm_shaderc_stubs.cpp
+            /tools/cook_sprite_atlases_main.cpp
+            /tools/SpriteAtlasEncode.cpp
+            /tools/SpriteAtlasEncode.h
+            /tools/TextureBlockEncode.cpp
+            /tools/TextureBlockEncode.h
+            /tools/cook_model_textures_main.cpp
+            /tools/CookModelGeometry.cpp
+            /tools/CookModelGeometry.h
+
+      - name: Install the MinGW-w64 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ninja-build g++-mingw-w64-x86-64-posix \
+            gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 libgl1-mesa-dev libx11-dev libxext-dev
+
+      - name: Build the host shader compiler
+        run: |
+          cmake -S openyamm -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENYAMM_BUILD_DESKTOP_EXECUTABLE=OFF -DOPENYAMM_BUILD_TESTS=OFF \
+            -DOPENYAMM_BUILD_TOOLS=OFF -DSDL_ALSA=OFF -DSDL_JACK=OFF -DSDL_KMSDRM=OFF -DSDL_PIPEWIRE=OFF \
+            -DSDL_PULSEAUDIO=OFF -DSDL_SNDIO=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_WAYLAND=OFF -DSDL_X11=OFF
+          cmake --build build-host --target openyamm_shaderc
+
+      - name: Build the Windows package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cmake -S openyamm -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/mingw-w64-x86_64.cmake \
+            -DOPENYAMM_BUILD_DESKTOP_EXECUTABLE=ON -DOPENYAMM_BUILD_TESTS=OFF \
+            -DOPENYAMM_BUILD_TOOLS=OFF -DOPENYAMM_HOST_SHADERC="$PWD/build-host/openyamm_shaderc" \
+            -DOPENYAMM_RELEASE_THIN=ON -DOPENYAMM_RELEASE_VERSION="$VERSION"
+          cmake --build build-windows --target openyamm_release_package
+
+      - name: Check the Windows package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          stage=build-windows/release/Release/OpenYAMM
+          for entry in OpenYAMM.exe app/current "app/$VERSION/openyamm.exe" "app/$VERSION/OpenYAMM-launcher.exe" \
+            "app/$VERSION/runtime/shaders/glsl/vs_model.bin" "app/$VERSION/runtime/shaders/glsl/fs_sprite_atlas.bin"; do
+            test -f "$stage/$entry" || { echo "::error::The Windows package lacks $entry"; exit 1; }
+          done
+          if find "$stage" -path '*/shaders/dxbc' | grep -q .; then
+            echo "::error::The Windows package contains unused DirectX shaders."
+            exit 1
+          fi
+          # The toolchain links the MinGW runtime statically: only Windows system DLLs may be imported.
+          for executable in "$stage/app/$VERSION/openyamm.exe" "$stage/OpenYAMM.exe"; do
+            imports="$(x86_64-w64-mingw32-objdump -p "$executable" | sed -n 's/^\s*DLL Name: //p')"
+            echo "$executable: $(tr '\n' ' ' <<< "$imports")"
+            if grep -Eiq '^(libstdc\+\+|libgcc|libwinpthread|SDL3)' <<< "$imports"; then
+              echo "::error::$executable imports non-system DLLs."
+              exit 1
+            fi
+          done
+
+      - name: Upload the Windows stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage-windows-x64
+          path: build-windows/release/Release/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Pack the static libraries
+        run: |
+          find build-host -name '*.a' -print0 | xargs -0 zip -q static-libs-host.zip
+          find build-windows -name '*.a' -print0 | xargs -0 zip -q static-libs-windows-x64.zip
+
+      - name: Upload the host static libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-libs-host
+          path: static-libs-host.zip
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the Windows static libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-libs-windows-x64
+          path: static-libs-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    name: Attach static libraries to GitHub Release
+    needs: [meta, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download the artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+
+      - name: Attach to the GitHub Release
+        run: |
+          asset="artifacts/static-libs-windows-x64/static-libs-windows-x64.zip"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --notes "Static libraries built from $REPO $TAG"
+          fi

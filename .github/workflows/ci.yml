@@ -156,6 +156,120 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Native Windows x64 build in MSYS2 UCRT64, alongside the cross-compiled windows job above.
+  # Not a cross build: CMake builds the host shaderc/cooker locally. CMAKE_EXE_LINKER_FLAGS=-static
+  # links the MinGW runtime in, so the package needs no runtime DLLs, as in the cross build.
+  windows-ucrt64:
+    name: Windows x64 (MSYS2 UCRT64)
+    needs: meta
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: make zip git
+          pacboy: gcc:p cmake:p ninja:p python:p
+
+      # FFmpeg's configure is a shell script; CRLF checkouts break it.
+      - name: Disable git line-ending conversion
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.REPO }}
+          ref: ${{ needs.meta.outputs.tag }}
+          path: openyamm
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CMakeLists.txt
+            /LICENSE
+            /COPYRIGHT
+            /cmake/
+            /core/
+            /engine/
+            /game/
+            /third_party/cgltf/
+            /packaging/
+            /tools/openyamm_shaderc_stubs.cpp
+            /tools/cook_sprite_atlases_main.cpp
+            /tools/SpriteAtlasEncode.cpp
+            /tools/SpriteAtlasEncode.h
+            /tools/TextureBlockEncode.cpp
+            /tools/TextureBlockEncode.h
+            /tools/cook_model_textures_main.cpp
+            /tools/CookModelGeometry.cpp
+            /tools/CookModelGeometry.h
+
+      - name: Build the Windows package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cmake -S openyamm -B build-windows-ucrt64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS=-static \
+            -DOPENYAMM_BUILD_DESKTOP_EXECUTABLE=ON -DOPENYAMM_BUILD_TESTS=OFF \
+            -DOPENYAMM_BUILD_TOOLS=OFF -DOPENYAMM_COOK_ON_BUILD=OFF \
+            -DOPENYAMM_RELEASE_THIN=ON -DOPENYAMM_RELEASE_VERSION="$VERSION"
+          cmake --build build-windows-ucrt64 --target openyamm_release_package
+
+      - name: Check the Windows package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          stage=build-windows-ucrt64/release/Release/OpenYAMM
+          for entry in OpenYAMM.exe app/current "app/$VERSION/openyamm.exe" "app/$VERSION/OpenYAMM-launcher.exe" \
+            "app/$VERSION/runtime/shaders/glsl/vs_model.bin" "app/$VERSION/runtime/shaders/glsl/fs_sprite_atlas.bin"; do
+            test -f "$stage/$entry" || { echo "::error::The Windows package lacks $entry"; exit 1; }
+          done
+          if find "$stage" -path '*/shaders/dxbc' | grep -q .; then
+            echo "::error::The Windows package contains unused DirectX shaders."
+            exit 1
+          fi
+          # -static links the MinGW runtime into the executables: only Windows system DLLs may be imported.
+          for executable in "$stage/app/$VERSION/openyamm.exe" "$stage/OpenYAMM.exe"; do
+            imports="$(objdump -p "$executable" | sed -n 's/^[[:space:]]*DLL Name: //p')"
+            echo "$executable: $(tr '\n' ' ' <<< "$imports")"
+            if grep -Eiq '^(libstdc\+\+|libgcc|libwinpthread|SDL3)' <<< "$imports"; then
+              echo "::error::$executable imports non-system DLLs."
+              exit 1
+            fi
+          done
+
+      - name: Upload the Windows UCRT64 stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage-windows-x64-ucrt64
+          path: build-windows-ucrt64/release/Release/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Pack the static libraries and third-party packages
+        run: |
+          if [ -d build-windows-ucrt64/_deps ]; then
+            zip -q -r static-libs-windows-x64-ucrt64.zip build-windows-ucrt64/_deps
+          fi
+          find build-windows-ucrt64 -name '*.a' ! -path '*/_deps/*' -print0 | \
+            xargs -0 zip -q static-libs-windows-x64-ucrt64.zip
+
+      - name: Upload the Windows UCRT64 static libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-libs-windows-x64-ucrt64
+          path: static-libs-windows-x64-ucrt64.zip
+          if-no-files-found: error
+          retention-days: 3
+
   # Step 3 — Linux x64, adapted from the reference. Same layout as windows: source in
   # openyamm/, build outputs in build-linux/ at the workspace root.
   linux:
@@ -427,7 +541,7 @@ jobs:
 
   release:
     name: Attach static libraries to GitHub Release
-    needs: [meta, windows, linux, macos]
+    needs: [meta, windows, windows-ucrt64, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -449,6 +563,15 @@ jobs:
           delete-existing-release: true
           asset-path: artifacts/static-libs-windows-x64/static-libs-windows-x64.zip
           asset-name: static-libs-windows-x64.zip
+          asset-content-type: application/zip
+
+      - name: Upload the Windows UCRT64 static libraries to the release
+        uses: im-open/upload-release-asset@v1.2.1
+        with:
+          github-token: ${{ github.token }}
+          upload-url: ${{ steps.create_release.outputs.asset-upload-url }}
+          asset-path: artifacts/static-libs-windows-x64-ucrt64/static-libs-windows-x64-ucrt64.zip
+          asset-name: static-libs-windows-x64-ucrt64.zip
           asset-content-type: application/zip
 
       - name: Upload the Linux static libraries to the release

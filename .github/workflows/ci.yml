@@ -132,10 +132,13 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Pack the static libraries
+      - name: Pack the static libraries and third-party packages
         run: |
           find build-host -name '*.a' -print0 | xargs -0 zip -q static-libs-host.zip
-          find build-windows -name '*.a' -print0 | xargs -0 zip -q static-libs-windows-x64.zip
+          if [ -d build-windows/_deps ]; then
+            zip -q -r static-libs-windows-x64.zip build-windows/_deps
+          fi
+          find build-windows -name '*.a' ! -path '*/_deps/*' -print0 | xargs -0 zip -q static-libs-windows-x64.zip
 
       - name: Upload the host static libraries
         uses: actions/upload-artifact@v7
@@ -265,9 +268,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Pack the Linux static libraries
+      - name: Pack the Linux static libraries and third-party packages
         run: |
-          find build-linux -name '*.a' -print0 | xargs -0 zip -q static-libs-linux-x64.zip
+          if [ -d build-linux/_deps ]; then
+            zip -q -r static-libs-linux-x64.zip build-linux/_deps
+          fi
+          find build-linux -name '*.a' ! -path '*/_deps/*' -print0 | xargs -0 zip -q static-libs-linux-x64.zip
 
       - name: Upload the Linux static libraries
         uses: actions/upload-artifact@v7
@@ -404,9 +410,12 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Pack the macOS static libraries
+      - name: Pack the macOS static libraries and third-party packages
         run: |
-          find build-macos -name '*.a' -print0 | xargs -0 zip -q static-libs-macos-arm64.zip
+          if [ -d build-macos/_deps ]; then
+            zip -q -r static-libs-macos-arm64.zip build-macos/_deps
+          fi
+          find build-macos -name '*.a' ! -path '*/_deps/*' -print0 | xargs -0 zip -q static-libs-macos-arm64.zip
 
       - name: Upload the macOS static libraries
         uses: actions/upload-artifact@v7
@@ -422,25 +431,40 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    env:
-      TAG: ${{ needs.meta.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Download the artifacts
         uses: actions/download-artifact@v7
         with:
           path: artifacts
 
-      - name: Attach to the GitHub Release
-        run: |
-          assets=(
-            artifacts/static-libs-windows-x64/static-libs-windows-x64.zip
-            artifacts/static-libs-linux-x64/static-libs-linux-x64.zip
-            artifacts/static-libs-macos-arm64/static-libs-macos-arm64.zip
-          )
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" --notes "Static libraries built from $REPO $TAG"
-          fi
+      - name: Create the GitHub Release
+        id: create_release
+        uses: im-open/create-release@v4.0.0
+        with:
+          github-token: ${{ github.token }}
+          tag-name: ${{ needs.meta.outputs.tag }}
+          release-name: ${{ needs.meta.outputs.tag }}
+          commitish: ${{ github.event.repository.default_branch }}
+          body: "built ${{ needs.meta.outputs.tag }}"
+          delete-existing-release: true
+          asset-path: artifacts/static-libs-windows-x64/static-libs-windows-x64.zip
+          asset-name: static-libs-windows-x64.zip
+          asset-content-type: application/zip
+
+      - name: Upload the Linux static libraries to the release
+        uses: im-open/upload-release-asset@v1.2.1
+        with:
+          github-token: ${{ github.token }}
+          upload-url: ${{ steps.create_release.outputs.asset-upload-url }}
+          asset-path: artifacts/static-libs-linux-x64/static-libs-linux-x64.zip
+          asset-name: static-libs-linux-x64.zip
+          asset-content-type: application/zip
+
+      - name: Upload the macOS static libraries to the release
+        uses: im-open/upload-release-asset@v1.2.1
+        with:
+          github-token: ${{ github.token }}
+          upload-url: ${{ steps.create_release.outputs.asset-upload-url }}
+          asset-path: artifacts/static-libs-macos-arm64/static-libs-macos-arm64.zip
+          asset-name: static-libs-macos-arm64.zip
+          asset-content-type: application/zip

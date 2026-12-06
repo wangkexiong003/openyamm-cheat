@@ -153,9 +153,272 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Step 3 — Linux x64, adapted from the reference. Same layout as windows: source in
+  # openyamm/, build outputs in build-linux/ at the workspace root.
+  linux:
+    name: Linux x64
+    needs: meta
+    # Oldest supported base: binaries built here need glibc 2.35 (Ubuntu 22.04, Debian 12, Fedora 36+).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.REPO }}
+          ref: ${{ needs.meta.outputs.tag }}
+          path: openyamm
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CMakeLists.txt
+            /LICENSE
+            /COPYRIGHT
+            /cmake/
+            /core/
+            /engine/
+            /game/
+            /third_party/cgltf/
+            /packaging/
+            /tests/
+            /third_party/doctest/
+            /tools/LegacyLuaExport.cpp
+            /tools/LegacyLuaExport.h
+            /tools/legacy_events/
+            /tools/openyamm_shaderc_stubs.cpp
+            /tools/cook_sprite_atlases_main.cpp
+            /tools/SpriteAtlasEncode.cpp
+            /tools/SpriteAtlasEncode.h
+            /tools/TextureBlockEncode.cpp
+            /tools/TextureBlockEncode.h
+            /tools/cook_model_textures_main.cpp
+            /tools/CookModelGeometry.cpp
+            /tools/CookModelGeometry.h
+            /tools/package_runtime_assets.py
+            /tools/runtime_packs.py
+            /tools/packaging/
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # GCC 13 for C++20; its libstdc++ is linked statically. SDL needs the headers of every
+      # display and audio backend it loads at runtime; a missing one would silently drop that
+      # backend (checked below). Launchpad's PPA answers many downloads with 503 at busy times,
+      # so apt retries each file.
+      - name: Install the toolchain and SDL backend headers
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get -o Acquire::Retries=20 update
+          sudo apt-get -o Acquire::Retries=20 install --no-install-recommends -y gcc-13 g++-13 ninja-build pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev libwayland-bin wayland-protocols libdecor-0-dev libegl-dev libgl-dev libgles-dev \
+            libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev \
+            libusb-1.0-0-dev libibus-1.0-dev
+          "$CC" --version | head -n 1
+          "$CXX" --version | head -n 1
+
+      - name: Build the Linux package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cmake -S openyamm -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOPENYAMM_BUILD_DESKTOP_EXECUTABLE=ON -DOPENYAMM_BUILD_TESTS=ON \
+            -DOPENYAMM_BUILD_TOOLS=OFF -DOPENYAMM_COOK_ON_BUILD=OFF -DOPENYAMM_STATIC_LIBSTDCXX=ON \
+            -DOPENYAMM_RUNTIME_SHADER_PATH=runtime/shaders -DOPENYAMM_RELEASE_THIN=ON \
+            -DOPENYAMM_RELEASE_VERSION="$VERSION"
+          cmake --build build-linux --target openyamm_release_package openyamm_unit_tests
+
+      - name: Check the Linux package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          stage=build-linux/release/Release/OpenYAMM
+          for entry in OpenYAMM app/current "app/$VERSION/openyamm" "app/$VERSION/OpenYAMM-launcher" \
+            "app/$VERSION/runtime/shaders/glsl/vs_model.bin" "app/$VERSION/runtime/shaders/glsl/fs_sprite_atlas.bin"; do
+            test -f "$stage/$entry" || { echo "::error::The Linux package lacks $entry"; exit 1; }
+          done
+          openyamm/packaging/check_linux_binary.sh "$stage/app/$VERSION/openyamm" "$stage/OpenYAMM"
+          config="$(find build-linux/_deps/sdl3-build -name SDL_build_config.h | head -n 1)"
+          for driver in VIDEO_DRIVER_X11 VIDEO_DRIVER_WAYLAND AUDIO_DRIVER_PIPEWIRE AUDIO_DRIVER_PULSEAUDIO \
+            AUDIO_DRIVER_ALSA; do
+            grep -Eq "^#define SDL_$driver 1" "$config" || { echo "::error::SDL was built without $driver."; exit 1; }
+          done
+
+      # The tests that need no game content: updater, installation layout and user data.
+      - name: Run the installation unit tests
+        run: >-
+          ./build-linux/tests/openyamm_unit_tests
+          --source-file='*UpdaterTests.cpp,*UserDataPathsTests.cpp,*LogFileTests.cpp,*AssetPackIndexTests.cpp,*SettingsFileTests.cpp'
+
+      - name: Upload the Linux stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage-linux-x64
+          path: build-linux/release/Release/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Pack the Linux static libraries
+        run: |
+          find build-linux -name '*.a' -print0 | xargs -0 zip -q static-libs-linux-x64.zip
+
+      - name: Upload the Linux static libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-libs-linux-x64
+          path: static-libs-linux-x64.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  # Step 4 — macOS arm64, adapted from the reference. Same layout as the other
+  # jobs: source in openyamm/, build outputs in build-macos/ at the workspace root.
+  macos:
+    name: macOS arm64
+    needs: meta
+    # Apple silicon; the game needs macOS 14 or newer (CMAKE_OSX_DEPLOYMENT_TARGET).
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.REPO }}
+          ref: ${{ needs.meta.outputs.tag }}
+          path: openyamm
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /CMakeLists.txt
+            /LICENSE
+            /COPYRIGHT
+            /cmake/
+            /core/
+            /engine/
+            /game/
+            /third_party/cgltf/
+            /packaging/
+            /tests/
+            /third_party/doctest/
+            /tools/LegacyLuaExport.cpp
+            /tools/LegacyLuaExport.h
+            /tools/legacy_events/
+            /tools/openyamm_shaderc_stubs.cpp
+            /tools/cook_sprite_atlases_main.cpp
+            /tools/SpriteAtlasEncode.cpp
+            /tools/SpriteAtlasEncode.h
+            /tools/TextureBlockEncode.cpp
+            /tools/TextureBlockEncode.h
+            /tools/cook_model_textures_main.cpp
+            /tools/CookModelGeometry.cpp
+            /tools/CookModelGeometry.h
+            /tools/package_runtime_assets.py
+            /tools/runtime_packs.py
+            /tools/packaging/
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the build tools
+        run: |
+          brew install ninja
+          xcodebuild -version
+          cmake --version | head -n 1
+
+      - name: Build the macOS package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -o pipefail
+          build() {
+            cmake -S openyamm -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+              -DOPENYAMM_BUILD_DESKTOP_EXECUTABLE=ON -DOPENYAMM_BUILD_TESTS=ON \
+              -DOPENYAMM_BUILD_TOOLS=OFF -DOPENYAMM_COOK_ON_BUILD=OFF -DOPENYAMM_RELEASE_THIN=ON \
+              -DOPENYAMM_RELEASE_VERSION="$VERSION" &&
+              cmake --build build-macos --target openyamm_release_package openyamm_unit_tests
+          }
+          # The errors also go into one annotation: unlike the log, annotations can be read without signing in.
+          if ! build 2>&1 | tee build.log; then
+            errors="$(grep -E -A4 '(: (fatal )?error|CMake Error|FAILED: |ld: |Undefined symbols)' build.log | head -n 80)"
+            echo "::error title=macOS build::${errors//$'\n'/%0A}"
+            exit 1
+          fi
+
+      - name: Check the macOS package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          stage=build-macos/release/Release/OpenYAMM
+          app="$stage/app/$VERSION/OpenYAMM.app"
+          for entry in OpenYAMM app/current "app/$VERSION/OpenYAMM-launcher" \
+            "app/$VERSION/OpenYAMM.app/Contents/MacOS/OpenYAMM" "app/$VERSION/OpenYAMM.app/Contents/Info.plist" \
+            "app/$VERSION/OpenYAMM.app/Contents/Resources/runtime/shaders/metal/vs_model.bin" \
+            "app/$VERSION/OpenYAMM.app/Contents/Resources/runtime/shaders/metal/fs_sprite_atlas.bin"; do
+            test -f "$stage/$entry" || { echo "::error::The macOS package lacks $entry"; exit 1; }
+          done
+          # A downloaded app whose seal is broken is "damaged" to macOS, with no way to open it.
+          codesign --verify --strict --verbose=2 "$app"
+          # The players' disk image: the same sealed app and a link to Applications.
+          image=build-macos/release/OpenYAMM-macos-arm64-Release.dmg
+          mount="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
+          codesign --verify --strict "$mount/OpenYAMM.app"
+          test "$(readlink "$mount/Applications")" = /Applications
+          diff -r "$mount/OpenYAMM.app" "$app"
+          hdiutil detach "$mount"
+          mv "$image" build-macos/release/Release/OpenYAMM.dmg
+          # Only the system's libraries and frameworks: players install nothing.
+          for executable in "$app/Contents/MacOS/OpenYAMM" "$stage/OpenYAMM"; do
+            lipo -archs "$executable" | grep -qx arm64 || { echo "::error::$executable is not arm64 only."; exit 1; }
+            libraries="$(otool -L "$executable" | tail -n +2 | awk '{print $1}')"
+            echo "$executable: $(tr '\n' ' ' <<< "$libraries")"
+            if grep -Ev '^(/usr/lib/|/System/Library/)' <<< "$libraries" | grep -q .; then
+              echo "::error::$executable links libraries outside the system."
+              exit 1
+            fi
+          done
+
+      # The tests that need no game content: updater, installation layout and user data.
+      - name: Run the installation unit tests
+        run: >-
+          ./build-macos/tests/openyamm_unit_tests
+          --source-file='*UpdaterTests.cpp,*UserDataPathsTests.cpp,*LogFileTests.cpp,*AssetPackIndexTests.cpp,*SettingsFileTests.cpp'
+
+      - name: Upload the macOS stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage-macos-arm64
+          path: build-macos/release/Release/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Pack the macOS static libraries
+        run: |
+          find build-macos -name '*.a' -print0 | xargs -0 zip -q static-libs-macos-arm64.zip
+
+      - name: Upload the macOS static libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: static-libs-macos-arm64
+          path: static-libs-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 3
+
   release:
     name: Attach static libraries to GitHub Release
-    needs: [meta, windows]
+    needs: [meta, windows, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -170,10 +433,14 @@ jobs:
 
       - name: Attach to the GitHub Release
         run: |
-          asset="artifacts/static-libs-windows-x64/static-libs-windows-x64.zip"
+          assets=(
+            artifacts/static-libs-windows-x64/static-libs-windows-x64.zip
+            artifacts/static-libs-linux-x64/static-libs-linux-x64.zip
+            artifacts/static-libs-macos-arm64/static-libs-macos-arm64.zip
+          )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" \
+            gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
               --title "$TAG" --notes "Static libraries built from $REPO $TAG"
           fi

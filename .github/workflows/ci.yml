@@ -1,13 +1,14 @@
-# Step 1 — meta: resolve the latest tag of the given repository.
-# Later jobs consume the output as: ${{ needs.meta.outputs.tag }}
-#
-# Triggers: a push (code change) or a manual/HTTP-triggered workflow run.
-
 name: CI
 
 on:
   push:
   workflow_dispatch:
+    inputs:
+      build_tag:
+        description: "Tag to build (v2.4 or empty for latest)."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -17,28 +18,45 @@ env:
 
 jobs:
   meta:
-    name: Resolve the latest tag
+    name: Resolve the tag to build
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
     steps:
-      - name: Resolve the latest tag
+      - name: Resolve the tag to build
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_TAG: ${{ github.event.inputs.build_tag || '' }}
         run: |
           repo="$REPO"
-          # gh api /tags returns newest first; .[0] is the latest tag.
-          tag="$(gh api "repos/$repo/tags" --jq '.[0].name // empty')"
-          echo "Latest tag: $tag"
+          build_tag="$BUILD_TAG"
+          tag=""
+          if [ -n "$build_tag" ]; then
+            names="$(gh api --paginate "repos/$repo/tags" --jq '.[].name')"
+            while IFS= read -r name; do
+              if [ "$name" = "$build_tag" ]; then
+                tag="$name"
+                break
+              fi
+            done <<< "$names"
+            if [ -n "$tag" ]; then
+              echo "Using requested tag: $tag"
+            else
+              echo "Requested tag '$build_tag' not found in $repo."
+            fi
+          fi
+
+          if [ -z "$tag" ]; then
+            tag="$(gh api "repos/$repo/tags" --jq '.[0].name // empty')"
+            echo "Latest tag: $tag"
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-  # Step 2 — Windows x64, copied from the reference. The checkout paths and CMake flags
-  # still need to be adapted to this repository.
-  windows:
-    name: Windows x64
+  windows-cross:
+    name: Windows x64 (cross)
     needs: meta
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -48,8 +66,6 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v7
         with:
-          # Explicitly check out the input repo at the tag resolved by meta,
-          # instead of this workflow's own repository.
           repository: ${{ env.REPO }}
           ref: ${{ needs.meta.outputs.tag }}
           path: openyamm
@@ -114,7 +130,6 @@ jobs:
             echo "::error::The Windows package contains unused DirectX shaders."
             exit 1
           fi
-          # The toolchain links the MinGW runtime statically: only Windows system DLLs may be imported.
           for executable in "$stage/app/$VERSION/openyamm.exe" "$stage/OpenYAMM.exe"; do
             imports="$(x86_64-w64-mingw32-objdump -p "$executable" | sed -n 's/^\s*DLL Name: //p')"
             echo "$executable: $(tr '\n' ' ' <<< "$imports")"
@@ -156,11 +171,8 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Native Windows x64 build in MSYS2 UCRT64, alongside the cross-compiled windows job above.
-  # Not a cross build: CMake builds the host shaderc/cooker locally. CMAKE_EXE_LINKER_FLAGS=-static
-  # links the MinGW runtime in, so the package needs no runtime DLLs, as in the cross build.
   windows-ucrt64:
-    name: Windows x64 (MSYS2 UCRT64)
+    name: Windows x64 (msys2 ucrt64)
     needs: meta
     runs-on: windows-2022
     timeout-minutes: 180
@@ -178,7 +190,6 @@ jobs:
           install: make zip git
           pacboy: gcc:p cmake:p ninja:p python:p
 
-      # FFmpeg's configure is a shell script; CRLF checkouts break it.
       - name: Disable git line-ending conversion
         shell: pwsh
         run: git config --global core.autocrlf input
@@ -236,7 +247,6 @@ jobs:
             echo "::error::The Windows package contains unused DirectX shaders."
             exit 1
           fi
-          # -static links the MinGW runtime into the executables: only Windows system DLLs may be imported.
           for executable in "$stage/app/$VERSION/openyamm.exe" "$stage/OpenYAMM.exe"; do
             imports="$(objdump -p "$executable" | sed -n 's/^[[:space:]]*DLL Name: //p')"
             echo "$executable: $(tr '\n' ' ' <<< "$imports")"
@@ -270,12 +280,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Step 3 — Linux x64, adapted from the reference. Same layout as windows: source in
-  # openyamm/, build outputs in build-linux/ at the workspace root.
   linux:
     name: Linux x64
     needs: meta
-    # Oldest supported base: binaries built here need glibc 2.35 (Ubuntu 22.04, Debian 12, Fedora 36+).
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     env:
@@ -325,10 +332,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      # GCC 13 for C++20; its libstdc++ is linked statically. SDL needs the headers of every
-      # display and audio backend it loads at runtime; a missing one would silently drop that
-      # backend (checked below). Launchpad's PPA answers many downloads with 503 at busy times,
-      # so apt retries each file.
       - name: Install the toolchain and SDL backend headers
         run: |
           sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
@@ -368,7 +371,6 @@ jobs:
             grep -Eq "^#define SDL_$driver 1" "$config" || { echo "::error::SDL was built without $driver."; exit 1; }
           done
 
-      # The tests that need no game content: updater, installation layout and user data.
       - name: Run the installation unit tests
         run: >-
           ./build-linux/tests/openyamm_unit_tests
@@ -397,12 +399,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Step 4 — macOS arm64, adapted from the reference. Same layout as the other
-  # jobs: source in openyamm/, build outputs in build-macos/ at the workspace root.
   macos:
     name: macOS arm64
     needs: meta
-    # Apple silicon; the game needs macOS 14 or newer (CMAKE_OSX_DEPLOYMENT_TARGET).
     runs-on: macos-15
     timeout-minutes: 180
     env:
@@ -469,7 +468,6 @@ jobs:
               -DOPENYAMM_RELEASE_VERSION="$VERSION" &&
               cmake --build build-macos --target openyamm_release_package openyamm_unit_tests
           }
-          # The errors also go into one annotation: unlike the log, annotations can be read without signing in.
           if ! build 2>&1 | tee build.log; then
             errors="$(grep -E -A4 '(: (fatal )?error|CMake Error|FAILED: |ld: |Undefined symbols)' build.log | head -n 80)"
             echo "::error title=macOS build::${errors//$'\n'/%0A}"
@@ -488,9 +486,7 @@ jobs:
             "app/$VERSION/OpenYAMM.app/Contents/Resources/runtime/shaders/metal/fs_sprite_atlas.bin"; do
             test -f "$stage/$entry" || { echo "::error::The macOS package lacks $entry"; exit 1; }
           done
-          # A downloaded app whose seal is broken is "damaged" to macOS, with no way to open it.
           codesign --verify --strict --verbose=2 "$app"
-          # The players' disk image: the same sealed app and a link to Applications.
           image=build-macos/release/OpenYAMM-macos-arm64-Release.dmg
           mount="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image"
@@ -499,7 +495,6 @@ jobs:
           diff -r "$mount/OpenYAMM.app" "$app"
           hdiutil detach "$mount"
           mv "$image" build-macos/release/Release/OpenYAMM.dmg
-          # Only the system's libraries and frameworks: players install nothing.
           for executable in "$app/Contents/MacOS/OpenYAMM" "$stage/OpenYAMM"; do
             lipo -archs "$executable" | grep -qx arm64 || { echo "::error::$executable is not arm64 only."; exit 1; }
             libraries="$(otool -L "$executable" | tail -n +2 | awk '{print $1}')"
@@ -510,7 +505,6 @@ jobs:
             fi
           done
 
-      # The tests that need no game content: updater, installation layout and user data.
       - name: Run the installation unit tests
         run: >-
           ./build-macos/tests/openyamm_unit_tests
@@ -541,7 +535,7 @@ jobs:
 
   release:
     name: Attach static libraries to GitHub Release
-    needs: [meta, windows, windows-ucrt64, linux, macos]
+    needs: [meta, windows-cross, windows-ucrt64, linux, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
